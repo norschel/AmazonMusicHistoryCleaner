@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Clears "Recently Played" (stations, albums, playlists, ...) and "Song History" in the
-// Amazon Music macOS desktop app. The app is built on Chromium Embedded Framework, so it is
+// Amazon Music desktop app on macOS and Windows. The app uses Chromium Embedded Framework and is
 // driven via the Chrome DevTools Protocol: real right-click on the entry -> "Remove from history"
 // -> optional confirmation. No Accessibility permission or extra packages needed.
 
@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const USAGE = `Usage: node clean-history.mjs [options]
 
-  --restart          Quit Amazon Music and relaunch it with the debug port enabled
+  --restart          Relaunch Amazon Music with debugging (macOS or Microsoft Store app)
   --target <name>    What to clear: recents | songs | all (default: all)
                        recents = "Recently Played" (Library > Recents, top row)
                        songs   = "Song History"
@@ -41,11 +41,16 @@ if (opts.help) {
 }
 
 const PORT = Number(opts.port);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  console.error('--port must be an integer between 1 and 65535.');
+  process.exit(1);
+}
+const IS_WINDOWS = process.platform === 'win32';
 const MAX = Number(opts.max);
 const DELAY = Number(opts.delay);
 const MENU_LABEL = opts['menu-label'];
 const CONFIRM_LABEL = '^(remove|delete|confirm|ok|yes|entfernen|löschen|bestätigen|ja)$';
-const APP_BINARY = '/Applications/Amazon Music.app/Contents/MacOS/Amazon Music';
+const MAC_APP_BINARY = '/Applications/Amazon Music.app/Contents/MacOS/Amazon Music';
 
 // "Recently Played" is cleared in the carousel on Library > Recents: removing tiles from its
 // "See All" grid throws inside the app ("Cannot read property 'key' of undefined") and leaves
@@ -78,28 +83,66 @@ async function findPageTarget() {
   try {
     const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
     const targets = await res.json();
-    return (
-      targets.find((t) => t.type === 'page' && t.url.includes('/morpho/webapp/')) ??
-      targets.find((t) => t.type === 'page') ??
-      null
-    );
+    const app = targets.find((t) => t.type === 'page' && t.url.includes('/morpho/webapp/'));
+    if (app || IS_WINDOWS) return app;
+    return targets.find((t) => t.type === 'page') ?? null;
   } catch {
     return null;
   }
 }
 
-function appPids() {
+function restartWindowsApp() {
+  console.log(`Restarting Amazon Music with --remote-debugging-port=${PORT} ...`);
+  // The Store package path changes on updates. CEF children use the same exe as the main process.
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    $package = Get-AppxPackage -Name AmazonMobileLLC.AmazonMusic
+    if (!$package) { throw 'Amazon Music is not installed from the Microsoft Store for this user.' }
+    $exe = Join-Path $package.InstallLocation 'amazon music.exe'
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Amazon Music executable not found.' }
+
+    $session = (Get-Process -Id $PID).SessionId
+    $main = @(Get-CimInstance Win32_Process -Filter "Name='Amazon Music.exe' AND SessionId=$session" |
+      Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -and $_.CommandLine -notmatch '(^|\s)--type(=|\s)' })
+    if ($main.Count -gt 1) { throw 'Multiple Amazon Music instances found. Quit the app manually first.' }
+    $busy = Get-NetTCPConnection -State Listen |
+      Where-Object { $_.LocalPort -eq ${PORT} -and $_.OwningProcess -notin $main.ProcessId }
+    if ($busy) { throw 'Port ${PORT} is in use by another process. Choose a different --port.' }
+
+    if ($main.Count -eq 1) {
+      $app = Get-Process -Id $main[0].ProcessId
+      if ($app.Path -ne $exe) { throw 'Amazon Music process changed. Retry the restart.' }
+      if ($app.CloseMainWindow()) { $null = $app.WaitForExit(5000) }
+      if (!$app.HasExited) {
+        Stop-Process -Id $app.Id
+        if (!$app.WaitForExit(5000)) { throw 'Amazon Music did not exit.' }
+      }
+      Start-Sleep -Milliseconds 1500
+    }
+    Start-Process -FilePath $exe -ArgumentList '--remote-debugging-port=${PORT}'
+  `;
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30000,
+  });
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw new Error(`Could not restart Amazon Music: ${r.stderr.trim()}`);
+}
+
+function macAppPids() {
   // Match only the main binary, not "Amazon Music Helper" (killing the helper breaks the app start).
-  const r = spawnSync('pgrep', ['-f', `^${APP_BINARY}( --|$)`], { encoding: 'utf8' });
+  const r = spawnSync('pgrep', ['-f', `^${MAC_APP_BINARY}( --|$)`], { encoding: 'utf8' });
+  if (r.error) throw r.error;
   return r.stdout.split('\n').filter(Boolean).map(Number);
 }
 
-async function restartApp(startupGraceMs) {
-  const pids = appPids();
+async function restartMacApp() {
+  const pids = macAppPids();
   if (pids.length) {
     console.log('Quitting Amazon Music ...');
     for (const pid of pids) process.kill(pid, 'SIGTERM');
-    for (let i = 0; i < 40 && appPids().length; i++) await sleep(250);
+    for (let i = 0; i < 40 && macAppPids().length; i++) await sleep(250);
     await sleep(1500);
   }
   console.log(`Starting Amazon Music with --remote-debugging-port=${PORT} ...`);
@@ -107,10 +150,18 @@ async function restartApp(startupGraceMs) {
     const r = spawnSync('open', ['-a', 'Amazon Music', '--args', `--remote-debugging-port=${PORT}`], {
       encoding: 'utf8',
     });
+    if (r.error) throw r.error;
     if (r.status === 0) break;
     if (attempt === 5) throw new Error(`Could not start Amazon Music: ${r.stderr.trim()}`);
     await sleep(2000);
   }
+}
+
+async function restartApp(startupGraceMs) {
+  if (IS_WINDOWS) restartWindowsApp();
+  else if (process.platform === 'darwin') await restartMacApp();
+  else throw new Error('--restart requires macOS or Windows.');
+
   // Touching the DevTools port while the app boots makes it reject its native bindings
   // ("blockedUnTrustedContextCreation" in the app log) and hang on the splash screen.
   await sleep(startupGraceMs);
@@ -128,15 +179,16 @@ async function connectToApp() {
 
     const target = await findPageTarget();
     if (!target) {
-      throw new Error(
-        `Amazon Music is not reachable on port ${PORT}.\n` +
-          'Run again with --restart, or quit the app and start it manually with:\n' +
-          `  open -a "Amazon Music" --args --remote-debugging-port=${PORT}`,
-      );
+      const hint = IS_WINDOWS
+        ? 'Run again with --restart to launch the Microsoft Store app with debugging enabled.'
+        : 'Run again with --restart, or quit the app and start it manually with:\n' +
+          `  open -a "Amazon Music" --args --remote-debugging-port=${PORT}`;
+      throw new Error(`Amazon Music is not reachable on port ${PORT}.\n${hint}`);
     }
 
     const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
-    if (await waitFor(() => cdp.run(pageAppReady), 30000, 500)) return cdp;
+    if (IS_WINDOWS) console.log('Waiting for Amazon Music to finish loading (up to 3 minutes) ...');
+    if (await waitFor(() => cdp.run(pageAppReady), IS_WINDOWS ? 180000 : 30000, 500)) return cdp;
     cdp.close();
     console.warn('Amazon Music is stuck on its splash screen.');
   }
@@ -211,7 +263,8 @@ class Cdp {
 // ---------------------------------------------------------------------------
 
 function pageAppReady() {
-  return !!document.body && document.body.innerText.trim().length > 0;
+  const splash = document.querySelector('.splashScreen');
+  return !!document.body && document.body.innerText.trim().length > 0 && !(splash && splash.offsetWidth);
 }
 
 // Returns the DOM elements of the target list plus the app's own data for it. The data is the
@@ -221,7 +274,10 @@ function pageLocate(kind) {
   if (kind === 'recents') {
     const section = slice(document.querySelectorAll('section.container')).find((s) => {
       const h = s.querySelector('header h4');
-      return !!h && /^(recently played|zuletzt gespielt)$/i.test(h.textContent.trim());
+      // With songs but no tiles, the carousel keeps its Vue title but renders no header.
+      const vm = s.__vue__;
+      const title = h ? h.textContent : vm && vm.$options.name === 'm-visual-shoveler' && vm.title;
+      return !!title && /^(recently played|zuletzt gespielt)$/i.test(title.trim());
     });
     if (!section || !section.__vue__) return { elements: [], data: null };
     return { elements: slice(section.querySelectorAll('div.verticalTile')), data: section.__vue__.items || null };
@@ -259,6 +315,31 @@ function pageDescribe(el) {
 
 function pageIsOnHash(hash) {
   return location.hash === hash;
+}
+
+// A timeout alone does not mean that the Windows app has loaded an empty history.
+function pageShowsNoEntries(kind, hash) {
+  if (location.hash !== hash) return false;
+  if (kind === 'recents') {
+    const empty = document.querySelector('.recentsContainer .emptyViewport');
+    if (empty && empty.offsetWidth > 0) return true;
+    const carousel = pageLocate(kind);
+    return Array.isArray(carousel.data) && carousel.data.length === 0 && carousel.elements.length === 0;
+  }
+
+  const el = document.querySelector('.listingContainer');
+  const listing = el && el.__vue__;
+  if (!listing || !el.offsetWidth || listing.$options.name !== 'm-recents-listing') return false;
+  if (el.querySelector('tr.item.tableRow')) return false;
+  const options = listing.$props && listing.$props.options;
+  if (!options || options.type !== 'SONG_HISTORY') return false;
+  const list = listing.$children.find((child) => child.$options.name === 'm-virtualizedList');
+  if (!list || !list.listData) return false;
+  const pages = Object.keys(list.listData).filter((k) => /^page\d+$/.test(k));
+  return pages.length > 0 && pages.every((k) => {
+    const page = list.listData[k];
+    return page && Array.isArray(page.list) && page.list.length === 0;
+  });
 }
 
 function pageListItems(kind) {
@@ -378,6 +459,9 @@ async function openTarget(cdp, key) {
     }, target.hash);
   }
   const loaded = await waitFor(async () => (await cdp.run(pageListItems, key)).length > 0, 10000, 300);
+  if (!loaded && IS_WINDOWS && !(await cdp.run(pageShowsNoEntries, key, target.hash))) {
+    throw new Error(`Could not verify ${target.name}. Check that Amazon Music is signed in and has finished syncing.`);
+  }
   if (loaded && navigate) await sleep(1000); // let the page transition finish before clicking
   return loaded;
 }
@@ -429,7 +513,7 @@ async function clearTarget(cdp, key) {
   console.log(`\n== ${name} ==`);
 
   if (!(await openTarget(cdp, key))) {
-    console.log(`${name} is empty. Nothing to do.`);
+    console.log(IS_WINDOWS ? `No entries loaded for ${name}.` : `${name} is empty. Nothing to do.`);
     return 0;
   }
 

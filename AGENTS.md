@@ -3,9 +3,10 @@
 ## Project
 
 This repository contains a single-purpose Node.js script for clearing Amazon Music's
-**Recently Played** and **Song History** lists on macOS. The app is Amazon Music Desktop
-(observed version 9.5.2) and is built with Qt and Chromium Embedded Framework (CEF). The
-application bundle includes Chromium 79.
+**Recently Played** and **Song History** lists on macOS and Windows (experimental Microsoft
+Store support). Amazon Music Desktop 9.5.2 uses Qt and Chromium Embedded Framework (CEF)
+with Chromium 79. On Windows, restart, dry-run and the song menu were tested with 9.5.2.2478;
+removal and a populated carousel still need verification.
 
 The script uses Node's built-in `fetch` and global `WebSocket` to connect to the app's local
 Chrome DevTools Protocol (CDP) endpoint. It has no npm dependencies or package manifest.
@@ -30,7 +31,12 @@ Node.js 22 or later is required for the global WebSocket API.
   `blockedUnTrustedContextCreation` and leave the app on its splash screen. The script waits before
   connecting and retries when `--restart` is used.
 - When restarting, terminate only the main Amazon Music process. Do not terminate
-  `Amazon Music Helper`; it is needed to start the app correctly.
+  `Amazon Music Helper`. On Windows, resolve `AmazonMobileLLC.AmazonMusic` for the current
+  user and match the executable path and session. CEF children run the same executable with
+  `--type=...`; never stop processes by name.
+- On Windows the splash screen can display text for more than two minutes. Wait until it is
+  hidden. A list timeout alone is not evidence of an empty history. With songs but no tiles,
+  the `m-visual-shoveler` has a Vue title and empty `items` but no rendered header.
 
 ## Safe automation requirements
 
