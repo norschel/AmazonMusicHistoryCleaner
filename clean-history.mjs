@@ -22,6 +22,25 @@ const USAGE = `Usage: node clean-history.mjs [options]
                      (default: "remove from history|aus (dem )?verlauf entfernen")
   -h, --help         Show this help`;
 
+const JS_SOURCE_ESCAPE_MAP = {
+  '<': '\\u003C',
+  '>': '\\u003E',
+  '/': '\\u002F',
+  '\\': '\\\\',
+  '\b': '\\b',
+  '\f': '\\f',
+  '\n': '\\n',
+  '\r': '\\r',
+  '\t': '\\t',
+  '\0': '\\0',
+  '\u2028': '\\u2028',
+  '\u2029': '\\u2029'
+};
+
+function escapeUnsafeForJsSource(str) {
+  return str.replace(/[<>\/\\\b\f\n\r\t\0\u2028\u2029]/g, (ch) => JS_SOURCE_ESCAPE_MAP[ch]);
+}
+
 const { values: opts } = parseArgs({
   options: {
     restart: { type: 'boolean', default: false },
@@ -233,7 +252,8 @@ class Cdp {
   // fn runs inside the app's Chromium 79: keep it free of ?. and ?? syntax.
   // The PAGE_LIB helpers are available to it as local functions.
   async run(fn, ...args) {
-    const expression = `(function () { ${PAGE_LIB}\nreturn (${fn})(...${JSON.stringify(args)}); })()`;
+    const serializedArgs = escapeUnsafeForJsSource(JSON.stringify(args));
+    const expression = `(function () { ${PAGE_LIB}\nreturn (${fn})(...${serializedArgs}); })()`;
     const r = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (r.exceptionDetails) {
       throw new Error(`In-page error: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
